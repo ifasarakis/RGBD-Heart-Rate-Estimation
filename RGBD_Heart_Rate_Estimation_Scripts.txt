@@ -1,0 +1,263 @@
+RGBD HEART RATE ESTIMATION
+Οδηγός για τα 30 Python scripts
+
+Το best_transf_v5_1_long.pt
+είναι το αποθηκευμένο checkpoint που φορτώνει το live script.
+
+Πώς συνδέονται τα βασικά scripts
+Οι recorders αποθηκεύουν RGB και βάθος. Το build_all_pose_datasets.py
+μετατρέπει τις καταγραφές Orbbec και τα βίντεο Pierleoni σε δείγματα.
+Το train_transf_v5.py εκπαιδεύει την κλάση FusionHRModelV4 σε αυτά τα
+δείγματα. Τα δύο run_*.py αυτοματοποιούν την αναζήτηση ρυθμίσεων και
+την εκπαίδευση. Το realtime_pose_deepsort_4s_pipeline_latest_hr.py
+παίρνει νέα δεδομένα από την κάμερα και εκτιμά BPM ανά άτομο.
+
+HR = καρδιακός ρυθμός. BPM = παλμοί ανά λεπτό.
+ROI = περιοχή ενδιαφέροντος στην εικόνα.
+Checkpoint = αποθηκευμένα βάρη και, ανάλογα με το script, ρυθμίσεις.
+MAE = μέσο απόλυτο σφάλμα. RMSE = ρίζα μέσου τετραγωνικού σφάλματος.
+
+ΚΥΡΙΟΣ ΦΑΚΕΛΟΣ
+
+01. Transformer_Model_Fusion_v4.py
+Ορίζει το PyTorch μοντέλο FusionHRModelV4 που χρησιμοποιεί και ο trainer
+v5. Για κάθε ροή, ένα 2D CNN εξάγει χαρακτηριστικά ανά καρέ, ένας
+Transformer επεξεργάζεται τη χρονική ακολουθία και το attention pooling
+τη συμπτύσσει σε ένα διάνυσμα. Η σύντηξη γίνεται μετά το pooling.
+Τα rgb_quality και depth_available ρυθμίζουν τη συνεισφορά των ροών
+μέσω κανόνων και εκπαιδεύσιμης πύλης. Στην εκπαίδευση, το depth dropout
+απενεργοποιεί τυχαία το βάθος για ορισμένα δείγματα. Ο regressor
+συνενώνει τα σταθμισμένα embeddings RGB και depth, την έξοδο του
+CrossAttentionFusion και τις δύο ενδείξεις, και επιστρέφει μία
+κανονικοποιημένη τιμή HR ανά δείγμα.
+
+Λεπτομέρεια υλοποίησης: το CrossAttentionFusion δέχεται ένα token
+ανά ροή. Το softmax πάνω στο ένα depth token ισούται με 1, οπότε
+το συγκεκριμένο block μετασχηματίζει την προβολή του depth χωρίς
+να κάνει χρονική αντιστοίχιση καρέ ή να τη σταθμίζει μέσω του RGB query.
+Το RGB συμμετέχει στην τελική πρόβλεψη μέσω του δικού του embedding.
+
+02. build_all_pose_datasets.py
+Ενοποιεί τρεις πηγές: Orbbec QUALITY, Orbbec NOISY και Pierleoni RGB.
+Με προεπιλογές παραθύρου 3,8 s και βήματος 1 s, παράγει 90 καρέ RGB
+και 32 καρέ depth ανά δείγμα, σε ανάλυση 96×96. Στα Orbbec επιλέγει
+τα κοντινότερα καρέ με βάση timestamps και υπολογίζει ROI προσώπου
+για RGB και στήθους για depth μέσω YOLO Pose, με σταθερό ROI ως
+εφεδρεία. Διαβάζει το HR αναφοράς από τις ετικέτες των καταγραφών ή των
+βίντεο. Στο Pierleoni αποθηκεύει μηδενικό depth και depth_available=0.
+Δημιουργεί ένα .npz ανά παράθυρο και index.csv ανά πηγή, με HR, πηγή
+και διαδρομή αρχείου. Τα .npz περιλαμβάνουν και δείκτες αρχικών καρέ.
+
+03. convert_pierleoni_rgb_to_rgb90_npy.py
+Διαβάζει τα .avi του Pierleoni και αντιστοιχίζει το BPM κάθε βίντεο
+από τα TXT των συμμετεχόντων. Προεπιλεγμένα επιλέγει πέντε παράθυρα
+4 s απλωμένα στη διάρκεια του βίντεο, δειγματοληπτεί 90 καρέ ανά
+παράθυρο, τα μετατρέπει σε RGB και τα αλλάζει σε 96×96. Γράφει
+float32 .npy σχήματος (3,90,96,96) και index.csv στο rgb_only_windows.
+Η έξοδος χρησιμοποιείται στην RGB προεκπαίδευση και στους trainers
+που δέχονται χωριστό RGB-only dataset.
+
+04. pose_roi_extractor.py
+Βοηθητική κλάση για μία εικόνα. Φορτώνει YOLOv8 Pose, παίρνει τα
+keypoints του πρώτου ανιχνευμένου ατόμου και υπολογίζει ορθογώνια
+προσώπου και στήθους από μύτη/μάτια και ώμους αντίστοιχα. Περιορίζει
+τις συντεταγμένες στα όρια της εικόνας και επιστρέφει None για ROI
+που δεν μπορεί να υπολογίσει. Ο ενιαίος builder έχει δική του
+υλοποίηση του extractor και το live script δική του λογική ROI.
+
+05. realtime_pose_deepsort_4s_pipeline_latest_hr.py
+Παίρνει RGB και depth από Orbbec Femto Bolt με ευθυγράμμιση depth
+προς color μέσω λογισμικού. Το YOLO Pose εντοπίζει άτομα και
+keypoints, ενώ το DeepSORT κρατά ξεχωριστό track ID για κάθε άτομο.
+Με c συλλέγει 4 s και με q τερματίζει. Για κάθε έγκυρο track
+δειγματοληπτεί μέσω timestamps 90 RGB crops προσώπου και 32 depth
+crops στήθους (96×96), γράφει .npz, μεταδεδομένα track και σύνοψη
+καταγραφής. Μπορεί να ζητήσει χειροκίνητο HR αναφοράς. Ο predictor
+φορτώνει το checkpoint, μετατρέπει την έξοδο του μοντέλου σε BPM και
+κρατά την τελευταία διαθέσιμη εκτίμηση ανά track στην προεπισκόπηση.
+Η τιμή rgb_quality του inference ορίζεται από όρισμα με default 1,0.
+
+06. run_optuna_arch_then_train.py
+Εξωτερικός runner Optuna. Δοκιμάζει αρχιτεκτονική Transformer,
+ρυθμίσεις εκπαίδευσης και augmentation. Κάθε trial καλεί το
+train_transf_v5.py ως ξεχωριστή διεργασία για λίγες εποχές και
+εξάγει το καλύτερο validation score από το stdout. Αποθηκεύει τις
+καλύτερες ρυθμίσεις σε JSON και εκκινεί τελική εκπαίδευση με αυτές
+για παραγωγή checkpoint και log.
+
+07. run_transf_v5_1_long_train.py
+Runner μεγαλύτερης εκπαίδευσης. Διαβάζει ρυθμίσεις από το JSON της
+εξωτερικής αναζήτησης ή χρησιμοποιεί τις ενσωματωμένες τιμές του.
+Εκκινεί νέα εκπαίδευση μέσω train_transf_v5.py με σταθερές ρυθμίσεις,
+περισσότερες εποχές και προεπιλεγμένο augmentation. Παράγει μέσω
+του trainer το best_transf_v5_1_long.pt και JSON καταγραφής μετρικών.
+
+08. train_transf_v5.py
+Φορτώνει τα .npz του ενιαίου builder, φιλτράρει τις ετικέτες HR,
+χωρίζει train/validation/test ανά άτομο και δειγματοληπτεί τα
+datasets με διαφορετικά βάρη. Διατηρεί τα 90 RGB και τα 32 depth
+καρέ χωρίς χρονική παρεμβολή. Εφαρμόζει προαιρετική αλλοίωση μόνο
+στο training, με εκτίμηση rgb_quality από την αλλοίωση. Χωρίς
+augmentation χρησιμοποιεί rgb_quality=1. Εκπαιδεύει το FusionHRModelV4
+με AdamW και Smooth L1 πάνω στην κανονικοποιημένη πρόβλεψη και στο
+κανονικοποιημένο HR αναφοράς. Αναφέρει MAE/RMSE σε BPM ανά dataset.
+Το checkpoint επιλέγεται από 0,6 × MAE QUALITY + 0,4 × MAE Pierleoni
+με τις προεπιλογές. Το NOISY είναι προαιρετικό και μπορεί να
+συμμετέχει στην εκπαίδευση και την αξιολόγηση. Υπάρχει και εσωτερικό
+Optuna mode για αναζήτηση παραμέτρων.
+
+DUALHRMODEL SCRIPTS
+
+09. DualHRModel scripts/dual_hr_model.py
+Ορίζει δύο ανεξάρτητους κλάδους CNN, Transformer και attention pooling
+με χωριστούς regressors. Επιστρέφει HR από RGB και HR από depth ως
+δύο διαφορετικές εξόδους. Όταν λείπει depth, η δεύτερη έξοδος είναι
+None. Χρησιμοποιείται για να μετρηθεί η απόδοση κάθε ροής χωριστά.
+
+10. DualHRModel scripts/train_dual_output_hr.py
+Διαβάζει RGB-only .npy και RGB-D .npz, φιλτράρει ακατάλληλα HR και
+χωρίζει συμμετέχοντες ανά σύνολο. Με RGB-only δείγματα εκπαιδεύει
+τον RGB κλάδο. Με RGB-D δείγματα εκπαιδεύει τους δύο κλάδους με
+χωριστές απώλειες για την ίδια τιμή HR αναφοράς. Αναφέρει MAE/RMSE
+ανά έξοδο και αποθηκεύει το καλύτερο checkpoint.
+
+11. DualHRModel scripts/train_dual_pose_all.py
+Εκπαιδεύει το DualHRModel στα τρία pose datasets σε τρεις φάσεις.
+Ξεκινά με RGB προεκπαίδευση στο Pierleoni, συνεχίζει με εστίαση σε
+RGB-D από QUALITY και NOISY και ολοκληρώνει με μικτό fine-tuning
+και στα τρία. Χρησιμοποιεί μάσκα διαθεσιμότητας depth ώστε τα
+RGB-only δείγματα να συμμετέχουν μόνο στην RGB απώλεια.
+Αναφέρει μετρικές RGB και depth κατά πηγή και αποθηκεύει checkpoint.
+
+12. DualHRModel scripts/train_dual_pose_all_low_noisy_quality_ckpt.py
+Παραλλαγή του τριφασικού dual trainer με χαμηλότερη πιθανότητα
+δειγματοληψίας του NOISY. Στη δεύτερη φάση, το προεπιλεγμένο βάρος
+ανά δείγμα είναι 0,5 για NOISY και 1,0 για QUALITY. Συνεχίζει να
+αναφέρει μετρικές NOISY, ενώ για την επιλογή checkpoint λαμβάνει
+τις MAE του QUAL_VAL για τους διαθέσιμους κλάδους.
+
+SCRIPTS DATASET BUILDERS
+
+13. Scripts Dataset Builders/dataset_builder_4s_rgb90_depth32.py
+Διαβάζει RGB JPG, depth RAW και τα CSV χρόνων από δομή
+subject/session/clip. Επαναδειγματοληπτεί με βάση τα timestamps σε
+90 και 32 καρέ ανά παράθυρο 4 s, με προεπιλεγμένο resize 64×64.
+Γράφει .npz με τις δύο ροές και πληροφορίες δειγματοληψίας, μαζί
+με index.csv. Το index αυτής της έκδοσης δεν έχει στήλη HR.
+
+14. Scripts Dataset Builders/dataset_builder_4s_rgb90_depth32_with_hr_fixed_center_roi_only.py
+Διαβάζει δομή subject/clip και HR από το hr.txt, με τιμή -1 όταν
+απουσιάζει ή είναι άκυρο. Κόβει σταθερό κεντρικό ROI και στις δύο
+ροές με παραμετροποιήσιμα όρια. Παράγει .npz με 90 RGB και 32
+depth καρέ σε 96×96 και HR μέσα στο αρχείο και στο index.csv.
+
+15. Scripts Dataset Builders/dataset_builder_pose.py
+Προετοιμάζει Orbbec RGB-D clips με HR από hr.txt. Βγάζει το ROI για
+όλο το παράθυρο από pose στο μεσαίο RGB καρέ. Χρησιμοποιεί πρόσωπο
+για RGB και μεταφέρει το ROI στήθους σε συντεταγμένες βάθους με
+κλιμάκωση. Χρησιμοποιεί κεντρικό crop ως εφεδρεία για depth.
+Γράφει .npz με rgb, depth και hr και αντίστοιχο index.csv στο
+DatasetOut_pose. Προεπιλογές 3,8 s, βήμα 1 s, 90/32 καρέ, 96×96.
+
+SCRIPTS OLDER MODELS
+
+16. Scripts Older Models/MODEL_2D_CNN_TRANSF.py
+Ορίζει το HeartRateModel. Δέχεται κοινή ακολουθία τετρακάναλων
+καρέ RGB+depth, εξάγει χαρακτηριστικά με 2D CNN, τα επεξεργάζεται
+χρονικά με Transformer, υπολογίζει μέσο όρο στον χρόνο και
+επιστρέφει μία εκτίμηση HR ανά δείγμα μέσω γραμμικού regressor.
+
+17. Scripts Older Models/Transformer_Model_Fusion_v3.py
+Ορίζει δύο CNN–Transformer encoders που κρατούν χωριστές χρονικές
+ακολουθίες. Η cross-attention χρησιμοποιεί RGB tokens ως queries
+και depth tokens ως keys/values. Η μέση συγκέντρωση στον χρόνο
+γίνεται μετά την cross-attention και ο regressor δίνει μία τιμή HR.
+
+18. Scripts Older Models/Transformer_Model_Fusion_v4.py
+Ίδιο περιεχόμενο με το Transformer_Model_Fusion_v4.py του κύριου
+φακέλου (βλ. 01). Ορίζει το μοντέλο με ξεχωριστό χρονικό pooling
+ανά ροή, πύλη ποιότητας RGB και μία έξοδο εκτίμησης HR.
+
+19. Scripts Older Models/dual_hr_model.py
+Ίδιο περιεχόμενο με το DualHRModel scripts/dual_hr_model.py (βλ. 09).
+Ορίζει δύο ανεξάρτητες προβλέψεις HR, μία για RGB και μία για depth.
+
+20. Scripts Older Models/train_optionB_fusion_v2.py
+Περιέχει τόσο τον trainer όσο και το FusionHRModelV2. Συνδυάζει
+RGB-only .npy με RGB-D .npz και ενώνει pooled embeddings RGB και
+depth με τη σημαία διαθεσιμότητας depth για μία πρόβλεψη HR.
+Χρησιμοποιεί attention pooling, depth dropout, κανονικοποιημένες
+τιμές HR και Smooth L1. Το προεπιλεγμένο RGB-D dataset είναι
+./DatasetOut_centerROI. Αναφέρει σφάλματα σε BPM και γράφει checkpoint.
+
+SCRIPTS RGB_QUALITY
+
+21. Scripts RGB_QUALITY/pretrain_rgb_quality_model.py
+Εκπαιδεύει το RGBQualityHRModel πάνω στα παράθυρα rgb_only_windows
+του Pierleoni και στις ετικέτες HR. Χωρίζει ανά συμμετέχοντα,
+εκπαιδεύει με κανονικοποιημένο HR και Smooth L1, αξιολογεί σε BPM
+και αποθηκεύει το καλύτερο rgb_quality_model.pt που χρειάζεται
+ο scorer. Η εποπτεία του μοντέλου είναι το HR αναφοράς.
+
+22. Scripts RGB_QUALITY/rgb_quality_model.py
+Ορίζει το RGBQualityHRModel. Παίρνει ακολουθία RGB καρέ, χρησιμοποιεί
+2D CNN ανά καρέ και Transformer με χρονικό attention pooling, και
+επιστρέφει μία κανονικοποιημένη πρόβλεψη καρδιακού ρυθμού. Το ίδιο
+μοντέλο χρησιμοποιείται στην προεκπαίδευση και στον online scorer.
+
+23. Scripts RGB_QUALITY/rgb_quality_scorer.py
+Φορτώνει το RGB checkpoint, συγκεντρώνει προεπεξεργασμένα καρέ σε
+buffer και υπολογίζει BPM. Συνδυάζει τη σταθερότητα πρόσφατων
+προβλέψεων με φωτεινότητα, κίνηση και ευκρίνεια σε βαθμό ποιότητας
+0–1. Επιστρέφει τη συνολική τιμή, κατηγορία ποιότητας και
+επιμέρους μετρικές για χρήση από τον recorder.
+
+SCRIPTS RECORDERS
+
+24. Scripts Recorders/recorder_rgb_quality_monitor.py
+Καταγράφει κλιπ 4 s από Orbbec με ξεχωριστές ροές RGB και depth και
+δείχνει online αξιολόγηση RGB στην προεπισκόπηση μέσω του
+RGBQualityScorer. Γράφει RGB JPG, depth RAW, timestamps σε CSV,
+hr.txt με χειροκίνητη ετικέτα και rgb_quality.json με πληροφορίες
+ποιότητας της καταγραφής.
+
+25. Scripts Recorders/recorder_split_rgb_depth_4s.py
+Βασικός recorder 4 s για Orbbec/Femto Bolt. Ζητά αναγνωριστικό
+συμμετέχοντα, δείχνει προεπισκόπηση και αποθηκεύει με c.
+Χρησιμοποιεί ασύγχρονη εγγραφή για RGB JPG, depth RAW και
+ξεχωριστά CSV με timestamps. Οργανώνει τα δεδομένα σε subject/clip.
+
+26. Scripts Recorders/recorder_split_rgb_depth_prompt_subject_only_4s_with_hrtxt.py
+Recorder RGB-D 4 s με χειροκίνητο HR αναφοράς. Ζητά συμμετέχοντα
+στην έναρξη και BPM πριν από κάθε κλιπ. Μαζί με τις δύο ροές και
+τα CSV γράφει hr.txt με την τιμή ή ένδειξη UNKNOWN, ώστε να
+μπορεί να συμπληρωθεί η ετικέτα αργότερα.
+
+SCRIPTS TRAIN
+
+27. Scripts Train/train_optionB_fusion_v2.py
+Ίδια λογική και μοντέλο με το ομώνυμο script στον φάκελο Older
+Models (βλ. 20). Η διαφορά στον κώδικα είναι το προεπιλεγμένο
+--rgbd_root, που εδώ δείχνει στο ./DatasetOut_pose.
+
+28. Scripts Train/train_rgbd_rgb_only.py
+RGB-only baseline πάνω στα ίδια RGB-D αρχεία του DatasetOut_centerROI.
+Διαβάζει μόνο το RGB από τα .npz και εκπαιδεύει μοντέλο CNN,
+Transformer και attention pooling για μία πρόβλεψη HR. Χωρίζει τα
+σύνολα ανά άτομο και αναφέρει MAE/RMSE σε BPM. Χρησιμεύει για
+σύγκριση με την απόδοση μοντέλων που χρησιμοποιούν και βάθος.
+
+29. Scripts Train/train_transf_v4_pose_quality_noisy_soft.py
+Εκπαιδεύει το FusionHRModelV4 σε τρεις φάσεις, με Pierleoni για
+RGB προεκπαίδευση, εστίαση σε RGB-D και μικτό fine-tuning.
+Το NOISY συμμετέχει με μικρό βάρος δειγματοληψίας. Η επιλογή
+checkpoint βασίζεται σε QUALITY και Pierleoni. Στην εκπαίδευση
+περιλαμβάνει προαιρετική μεταβολή της τιμής rgb_quality.
+
+30. Scripts Train/train_transf_v4_pose_quality_only.py
+Εκπαιδεύει το FusionHRModelV4 με Pierleoni και QUALITY. Ξεκινά με
+προεκπαίδευση RGB στο Pierleoni, συνεχίζει με RGB-D στο QUALITY
+και τελειώνει με μικτό fine-tuning και σταθμισμένη δειγματοληψία
+των δύο πηγών. Αποθηκεύει checkpoints και αναφέρει μετρικές ανά
+dataset. Αποτελεί την παραλλαγή της τριφασικής εκπαίδευσης με
+καθαρές Orbbec καταγραφές.
